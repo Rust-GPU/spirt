@@ -517,6 +517,22 @@ impl RegionInputRewrites {
     fn rewrite_all(
         rewrites: &EntityOrientedDenseMap<Region, Self>,
     ) -> impl crate::transform::Transformer + '_ {
+        Self::rewrite(rewrites, true)
+    }
+
+    /// Like `rewrite_all`, but without renumbering, for values which end up in
+    /// the function while structurization is still running: `rewrite_all` will
+    /// be applied to them at the end, and renumbering twice is incorrect.
+    fn rewrite_all_except_renumbering(
+        rewrites: &EntityOrientedDenseMap<Region, Self>,
+    ) -> impl crate::transform::Transformer + '_ {
+        Self::rewrite(rewrites, false)
+    }
+
+    fn rewrite(
+        rewrites: &EntityOrientedDenseMap<Region, Self>,
+        renumber: bool,
+    ) -> impl crate::transform::Transformer + '_ {
         // FIXME(eddyb) maybe this should be provided by `transform`.
         use crate::transform::*;
         struct ReplaceValueWith<F>(F);
@@ -544,7 +560,9 @@ impl RegionInputRewrites {
                         renumbering_and_replacements,
                     )) => match renumbering_and_replacements[input_idx as usize] {
                         Ok(new_idx) => {
-                            new_v = Value::RegionInput { region, input_idx: new_idx };
+                            if renumber {
+                                new_v = Value::RegionInput { region, input_idx: new_idx };
+                            }
                             break;
                         }
                         Err(replacement) => new_v = replacement,
@@ -1275,9 +1293,11 @@ impl<'a> Structurizer<'a> {
                     .into_iter()
                     .enumerate()
                     .map(|(original_idx, mut backedge_value)| {
-                        RegionInputRewrites::rewrite_all(&self.region_input_rewrites)
-                            .transform_value_use(&backedge_value)
-                            .apply_to(&mut backedge_value);
+                        RegionInputRewrites::rewrite_all_except_renumbering(
+                            &self.region_input_rewrites,
+                        )
+                        .transform_value_use(&backedge_value)
+                        .apply_to(&mut backedge_value);
 
                         let original_idx = u32::try_from(original_idx).unwrap();
                         if backedge_value
@@ -1712,7 +1732,7 @@ impl<'a> Structurizer<'a> {
                     .flat_map(|(_, edge_bundle)| &mut edge_bundle.target_inputs),
             );
             for v in all_values {
-                RegionInputRewrites::rewrite_all(&self.region_input_rewrites)
+                RegionInputRewrites::rewrite_all_except_renumbering(&self.region_input_rewrites)
                     .transform_value_use(v)
                     .apply_to(v);
             }
@@ -1801,7 +1821,13 @@ impl<'a> Structurizer<'a> {
                         DeferredTarget::Return => per_case_target_input
                             .clone()
                             .flatten()
-                            .map(|v| self.func_def_body.at(v).type_of(self.cx))
+                            .map(|mut v| {
+                                // Declarations have already been renumbered.
+                                RegionInputRewrites::rewrite_all(&self.region_input_rewrites)
+                                    .transform_value_use(&v)
+                                    .apply_to(&mut v);
+                                self.func_def_body.at(v).type_of(self.cx)
+                            })
                             .dedup()
                             .exactly_one()
                             .ok()
